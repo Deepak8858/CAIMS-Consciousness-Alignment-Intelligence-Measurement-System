@@ -4,8 +4,9 @@ import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import prisma from '@/lib/db/client';
 import { CAIMS_DEFAULT_AGENTS } from '@/lib/debate/agents';
-import { checkRateLimit, getRateLimitHeaders } from '@/lib/middleware/rate-limit';
+import { checkRateLimit, getRateLimitHeaders, clientIp } from '@/lib/middleware/rate-limit';
 import { apiSuccess, apiError } from '@/lib/middleware/api-response';
+import { checkApiKey } from '@/lib/middleware/auth';
 import { logger } from '@/lib/logger';
 
 const CreateDebateSchema = z.object({
@@ -17,7 +18,23 @@ const CreateDebateSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
-  const ip = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'anonymous';
+  const auth = checkApiKey(req.headers);
+  if (!auth.ok) {
+    if (auth.reason === 'misconfigured') {
+      // Fail closed: keys were intended but none parsed — a 5xx tells the
+      // operator to fix config; it must never silently open the API.
+      return apiError('AUTH_MISCONFIGURED', 'API keys are misconfigured on the server', 503);
+    }
+    return apiError(
+      'UNAUTHORIZED',
+      auth.reason === 'missing_key'
+        ? 'API key required: send Authorization: Bearer <key> or x-api-key'
+        : 'Invalid API key',
+      401
+    );
+  }
+
+  const ip = clientIp(req.headers);
   const rateCheck = checkRateLimit(`debate:${ip}`, { windowMs: 60_000, maxRequests: 10 });
   if (!rateCheck.allowed) {
     return apiError('RATE_LIMITED', 'Too many requests', 429, getRateLimitHeaders(rateCheck));
@@ -80,14 +97,19 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET() {
-  const debates = await prisma.debate.findMany({
-    orderBy: { createdAt: 'desc' },
-    take: 50,
-    include: {
-      agents: true,
-      _count: { select: { turns: true } },
-      metrics: true,
-    },
-  });
-  return apiSuccess({ debates });
+  try {
+    const debates = await prisma.debate.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+      include: {
+        agents: true,
+        _count: { select: { turns: true } },
+        metrics: true,
+      },
+    });
+    return apiSuccess({ debates });
+  } catch (error) {
+    logger.error('Debate list failed', { error: error instanceof Error ? error.message : String(error) });
+    return apiError('INTERNAL_ERROR', 'Failed to retrieve debates', 500);
+  }
 }

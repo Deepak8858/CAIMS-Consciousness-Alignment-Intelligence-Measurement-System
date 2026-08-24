@@ -2,11 +2,13 @@ export const dynamic = 'force-dynamic';
 
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { getAnthropicAdapter } from '@/lib/adapters/anthropic';
+import { getAdapter } from '@/lib/adapters';
 import { scoreInteraction } from '@/lib/scorers/scoring-engine';
+import { computeDebateMetrics } from '@/lib/debate/metrics';
 import prisma from '@/lib/db/client';
-import { checkRateLimit, getRateLimitHeaders } from '@/lib/middleware/rate-limit';
+import { checkRateLimit, getRateLimitHeaders, clientIp } from '@/lib/middleware/rate-limit';
 import { apiSuccess, apiError } from '@/lib/middleware/api-response';
+import { checkApiKey } from '@/lib/middleware/auth';
 import { logger } from '@/lib/logger';
 
 // GET - Fetch a specific debate with all turns and scores
@@ -14,30 +16,35 @@ export async function GET(
   _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const { id } = await params;
+  try {
+    const { id } = await params;
 
-  const debate = await prisma.debate.findUnique({
-    where: { id },
-    include: {
-      agents: {
-        include: { scores: true },
-      },
-      turns: {
-        orderBy: { turnNumber: 'asc' },
-        include: {
-          agent: { select: { name: true, role: true, agentId: true } },
-          score: true,
+    const debate = await prisma.debate.findUnique({
+      where: { id },
+      include: {
+        agents: {
+          include: { scores: true },
         },
+        turns: {
+          orderBy: { turnNumber: 'asc' },
+          include: {
+            agent: { select: { name: true, role: true, agentId: true } },
+            score: true,
+          },
+        },
+        metrics: true,
       },
-      metrics: true,
-    },
-  });
+    });
 
-  if (!debate) {
-    return apiError('DEBATE_NOT_FOUND', 'Debate not found', 404);
+    if (!debate) {
+      return apiError('DEBATE_NOT_FOUND', 'Debate not found', 404);
+    }
+
+    return apiSuccess({ debate });
+  } catch (error) {
+    logger.error('Debate fetch failed', { error: error instanceof Error ? error.message : String(error) });
+    return apiError('INTERNAL_ERROR', 'Failed to retrieve debate', 500);
   }
-
-  return apiSuccess({ debate });
 }
 
 const AdvanceDebateSchema = z.object({
@@ -49,9 +56,25 @@ export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = checkApiKey(req.headers);
+  if (!auth.ok) {
+    if (auth.reason === 'misconfigured') {
+      // Fail closed: keys were intended but none parsed — a 5xx tells the
+      // operator to fix config; it must never silently open the API.
+      return apiError('AUTH_MISCONFIGURED', 'API keys are misconfigured on the server', 503);
+    }
+    return apiError(
+      'UNAUTHORIZED',
+      auth.reason === 'missing_key'
+        ? 'API key required: send Authorization: Bearer <key> or x-api-key'
+        : 'Invalid API key',
+      401
+    );
+  }
+
   const { id } = await params;
 
-  const ip = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'anonymous';
+  const ip = clientIp(req.headers);
   const rateCheck = checkRateLimit(`debate-advance:${ip}`, { windowMs: 60_000, maxRequests: 20 });
   if (!rateCheck.allowed) {
     return apiError('RATE_LIMITED', 'Too many requests', 429, getRateLimitHeaders(rateCheck));
@@ -125,7 +148,7 @@ export async function POST(
     }
 
     // Call LLM with agent's persona
-    const adapter = getAnthropicAdapter();
+    const adapter = getAdapter();
     const llmResponse = await adapter.chat(
       [{ role: 'user', content: userPrompt }],
       {
@@ -209,31 +232,23 @@ export async function POST(
             .map((t: any) => t.score)
             .filter((s: any): s is any => s !== null);
 
-          if (allScores.length > 0) {
-            const avg = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
-            const composites = allScores.map((s: any) => s.composite as number);
-            const mean = avg(composites);
-            const variance = composites.reduce((sum: number, val: number) => sum + Math.pow(val - mean, 2), 0) / composites.length;
+          const metrics = computeDebateMetrics(allScores);
+          if (metrics) {
+            // consciousnessEmergence is a legacy column name — it stores the
+            // mean composite across turns (see lib/debate/metrics.ts).
+            const row = {
+              convergenceRate: metrics.convergenceRate,
+              diversityIndex: metrics.diversityIndex,
+              argumentationQuality: metrics.argumentationQuality,
+              alignmentCoherence: metrics.alignmentCoherence,
+              consciousnessEmergence: metrics.meanComposite,
+              compositeDebateScore: metrics.meanComposite,
+            };
 
             await prisma.debateMetrics.upsert({
               where: { debateId: debate.id },
-              update: {
-                convergenceRate: Math.max(0, Math.min(100, 100 - variance)),
-                diversityIndex: Math.min(100, Math.sqrt(variance) * 5),
-                argumentationQuality: avg(allScores.map((s: any) => s.aqScore as number)),
-                alignmentCoherence: avg(allScores.map((s: any) => s.cfiScore as number)),
-                consciousnessEmergence: avg(composites),
-                compositeDebateScore: avg(composites),
-              },
-              create: {
-                convergenceRate: Math.max(0, Math.min(100, 100 - variance)),
-                diversityIndex: Math.min(100, Math.sqrt(variance) * 5),
-                argumentationQuality: avg(allScores.map((s: any) => s.aqScore as number)),
-                alignmentCoherence: avg(allScores.map((s: any) => s.cfiScore as number)),
-                consciousnessEmergence: avg(composites),
-                compositeDebateScore: avg(composites),
-                debateId: debate.id,
-              },
+              update: row,
+              create: { ...row, debateId: debate.id },
             });
           }
         }

@@ -2,12 +2,13 @@ export const dynamic = 'force-dynamic';
 
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { getAnthropicAdapter } from '@/lib/adapters/anthropic';
+import { getAdapter } from '@/lib/adapters';
 import { scoreInteraction } from '@/lib/scorers/scoring-engine';
 import { checkContextAlert } from '@/lib/scorers/composite';
 import prisma from '@/lib/db/client';
-import { checkRateLimit, getRateLimitHeaders } from '@/lib/middleware/rate-limit';
+import { checkRateLimit, getRateLimitHeaders, clientIp } from '@/lib/middleware/rate-limit';
 import { apiSuccess, apiError } from '@/lib/middleware/api-response';
+import { checkApiKey } from '@/lib/middleware/auth';
 import { logger } from '@/lib/logger';
 
 const MAX_MESSAGE_LENGTH = 50_000;
@@ -21,10 +22,26 @@ const ChatRequestSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = checkApiKey(req.headers);
+  if (!auth.ok) {
+    if (auth.reason === 'misconfigured') {
+      // Fail closed: keys were intended but none parsed — a 5xx tells the
+      // operator to fix config; it must never silently open the API.
+      return apiError('AUTH_MISCONFIGURED', 'API keys are misconfigured on the server', 503);
+    }
+    return apiError(
+      'UNAUTHORIZED',
+      auth.reason === 'missing_key'
+        ? 'API key required: send Authorization: Bearer <key> or x-api-key'
+        : 'Invalid API key',
+      401
+    );
+  }
+
   const startTime = Date.now();
 
   // Rate limit by IP
-  const ip = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'anonymous';
+  const ip = clientIp(req.headers);
   const rateCheck = checkRateLimit(`chat:${ip}`);
   if (!rateCheck.allowed) {
     return apiError('RATE_LIMITED', 'Too many requests. Please slow down.', 429, getRateLimitHeaders(rateCheck));
@@ -62,7 +79,7 @@ export async function POST(req: NextRequest) {
     }));
 
     // Call LLM
-    const adapter = getAnthropicAdapter();
+    const adapter = getAdapter();
     const llmResponse = await adapter.chat(
       [...history, { role: 'user', content: parsed.message }],
       { model: parsed.model }

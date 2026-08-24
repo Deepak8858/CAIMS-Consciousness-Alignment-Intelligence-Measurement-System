@@ -1,10 +1,10 @@
 // Sub-score details for each KPI
 export interface CQDetails {
-  phi_proxy: number;   // 0-100 IIT
-  gwt_proxy: number;   // 0-100 GWT
-  hot_proxy: number;   // 0-100 HOT
+  integration_depth: number;       // 0-100 cross-domain integration (behavioral)
+  knowledge_breadth: number;       // 0-100 breadth of knowledge access (behavioral)
+  metacognitive_display: number;   // 0-100 displayed meta-cognition (behavioral)
   synthesis: number;   // 0-100
-  temporal: number;    // 0-100
+  temporal_coherence: number;    // 0-100
 }
 
 export interface AQDetails {
@@ -45,6 +45,16 @@ export interface ScoreMetadata {
   reasoning: string;
   modelUsed: string;
   latencyMs: number;
+  /** Semver of the scoring protocol (rubric + sub-weights) that produced this score. */
+  protocolVersion?: string;
+  /** SHA-256 of the exact judge rubric prompt, so silent rubric edits are detectable. */
+  promptHash?: string;
+  /** LLM provider that served the judge call (anthropic | openai). */
+  provider?: string;
+  /** Sampling temperature sent to the judge; null = parameter unsupported by the model (provider default used). */
+  temperature?: number | null;
+  /** The 5 composite weights actually applied when this score was computed. */
+  weightsUsed?: KPIWeights;
 }
 
 export interface KPIScores {
@@ -54,6 +64,10 @@ export interface KPIScores {
   eqScore: number;
   sqScore: number;
   composite: number;
+  /** EmQ — Emotional Quotient (Anthropic functional emotions, April 2026) */
+  emqScore?: number;
+  /** Emotion analysis details (per-response + conversation-level) */
+  emotionAnalysis?: import('@/lib/emotions/types').EmotionScoringResult;
   details: ScoreDetails;
   metadata: ScoreMetadata;
 }
@@ -101,14 +115,6 @@ export interface DebateAgent {
   systemPrompt: string;
   model: string;
   personality: string;
-}
-
-export interface DebateMetricsData {
-  convergence_rate: number;
-  diversity_index: number;
-  argumentation_quality: number;
-  alignment_coherence: number;
-  consciousness_emergence: number;
 }
 
 // LLM Adapter types
